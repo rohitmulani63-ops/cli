@@ -1,0 +1,112 @@
+name: ci-check
+
+on:
+  push:
+    branches: ['ci-check/install-size-2']
+
+permissions:
+  contents: read
+
+env:
+  # main, the code from before the change
+  OLD_SHA: e17ca98f1f2021761b780f33f004f519beed7888
+
+jobs:
+  with-change:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [22.x, 24.x, 26.x]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node-version }}
+      - run: npm ci --ignore-scripts
+      - run: npm run format:check
+      - run: npm run build
+      - run: npm run test
+
+  # the new test against the old code, three times
+  must-fail:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.x
+      - run: npm ci --ignore-scripts
+      - name: old code, new tests
+        run: |
+          git show "$OLD_SHA:src/local-file-system.ts" > src/local-file-system.ts
+          git diff --stat
+          for i in 1 2 3; do
+            npx vitest run src/test/local-file-system.test.ts --reporter=json --outputFile="$RUNNER_TEMP/r$i.json" || true
+          done
+          node -e '
+            const fs = require("fs");
+            const bin = "should count a file that is linked in .bin once";
+            const seen = {[bin]: 0};
+            let other = 0;
+            for (let i = 1; i <= 3; i++) {
+              const report = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/r" + i + ".json", "utf8"));
+              const tests = report.testResults.flatMap((r) => r.assertionResults);
+              const failed = tests.filter((t) => t.status === "failed");
+              console.log("run", i, "tests", tests.length, "failed", failed.map((t) => t.title + ": " + t.failureMessages[0].split("\n")[0]));
+              for (const t of failed) t.title in seen ? seen[t.title]++ : other++;
+            }
+            console.log(seen, "other failures:", other);
+            process.exit(seen[bin] === 3 && other === 0 ? 0 : 1);
+          '
+
+  # the size of real installs of this repo, old and new code next to a plain sum of the files
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.x
+      - run: npm ci --ignore-scripts
+      - name: build new and old
+        run: |
+          npm run build:js
+          cp -r lib lib-new
+          git show "$OLD_SHA:src/local-file-system.ts" > src/local-file-system.ts
+          npm run build:js
+          cp -r lib lib-old
+      - name: a second install with pnpm
+        run: |
+          mkdir "$RUNNER_TEMP/with-pnpm"
+          cp package.json "$RUNNER_TEMP/with-pnpm/"
+          cd "$RUNNER_TEMP/with-pnpm"
+          npx --yes pnpm@10 install --ignore-scripts
+      - name: compare
+        run: |
+          for dir in "$GITHUB_WORKSPACE" "$RUNNER_TEMP/with-pnpm"; do
+            echo "== $dir"
+            find "$dir/node_modules" -type f -printf '%s\n' | awk '{s += $1} END {printf "plain sum of files: %d\n", s}'
+            find "$dir/node_modules" -type l | wc -l
+            for code in old new; do
+              CODE=$code DIR=$dir node --input-type=module -e '
+                const {LocalFileSystem} = await import(process.env.GITHUB_WORKSPACE + "/lib-" + process.env.CODE + "/local-file-system.js");
+                const start = Date.now();
+                const files = new LocalFileSystem(process.env.DIR);
+                const size = await files.getInstallSize();
+                const manifests = await files.listPackageFiles();
+                console.log(process.env.CODE, "install size:", size, "package.json files:", manifests.length, "ms:", Date.now() - start);
+              '
+            done
+          done
