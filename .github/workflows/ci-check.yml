@@ -1,0 +1,237 @@
+name: ci-check
+
+on:
+  push:
+    branches: ['ci-check/migrate-nested-1']
+
+permissions:
+  contents: read
+
+env:
+  # main, the code from before the change
+  OLD_SHA: e17ca98f1f2021761b780f33f004f519beed7888
+
+jobs:
+  with-change:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [22.x, 24.x, 26.x]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node-version }}
+      - run: npm ci --ignore-scripts
+      - run: npm run format:check
+      - run: npm run build
+      - run: npm run test
+
+  # the new test against the old code, three times
+  must-fail:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.x
+      - run: npm ci --ignore-scripts
+      - name: old code, new tests
+        run: |
+          git show "$OLD_SHA:src/commands/migrate.ts" > src/commands/migrate.ts
+          git diff --stat
+          npm run build:js
+          for i in 1 2 3; do
+            npx vitest run src/test/cli.test.ts --reporter=json --outputFile="$RUNNER_TEMP/r$i.json" || true
+          done
+          node -e '
+            const fs = require("fs");
+            const title = "leaves files in nested node_modules alone";
+            let seen = 0;
+            let other = 0;
+            for (let i = 1; i <= 3; i++) {
+              const report = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/r" + i + ".json", "utf8"));
+              const tests = report.testResults.flatMap((r) => r.assertionResults);
+              const failed = tests.filter((t) => t.status === "failed");
+              console.log("run", i, "tests", tests.length, "failed", failed.map((t) => t.title + ": " + t.failureMessages[0].split("\n")[0]));
+              for (const t of failed) t.title === title ? seen++ : other++;
+            }
+            console.log("new test failed:", seen, "other failures:", other);
+            process.exit(seen === 3 && other === 0 ? 0 : 1);
+          '
+
+  # real installs: which files does migrate change, with the old and the new code
+  measure:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.x
+      - run: npm ci --ignore-scripts
+      - name: build new and old
+        run: |
+          npm run build:js
+          cp -r lib lib-new
+          git show "$OLD_SHA:src/commands/migrate.ts" > src/commands/migrate.ts
+          npm run build:js
+          cp -r lib lib-old
+          grep -n "ignore: " lib-old/commands/migrate.js lib-new/commands/migrate.js
+      - name: migrate chalk in real installs
+        run: |
+          cat > measure.mjs <<'EOF'
+          import {createHash} from 'node:crypto';
+          import {execSync, spawnSync} from 'node:child_process';
+          import fs from 'node:fs';
+          import path from 'node:path';
+
+          const repo = process.cwd();
+          const base = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'measure-'));
+          const own = "import chalk from 'chalk';\n\nconsole.log(chalk.red('hi'));\n";
+
+          const write = (root, files) => {
+            for (const [name, content] of Object.entries(files)) {
+              const file = path.join(root, name);
+              fs.mkdirSync(path.dirname(file), {recursive: true});
+              fs.writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content, null, 2));
+            }
+          };
+          // every real file below root, links are not followed
+          const hashes = (root) => {
+            const seen = new Map();
+            const walk = (dir) => {
+              for (const entry of fs.readdirSync(dir, {withFileTypes: true})) {
+                const file = path.join(dir, entry.name);
+                if (entry.isDirectory()) walk(file);
+                else if (entry.isFile()) seen.set(path.relative(root, file).split(path.sep).join('/'), createHash('sha1').update(fs.readFileSync(file)).digest('hex'));
+              }
+            };
+            walk(root);
+            return seen;
+          };
+          const pnpm = (root) => execSync(`npx --yes pnpm@10 install --ignore-scripts --store-dir "${path.join(root, '..', 'store')}"`, {cwd: root, stdio: 'pipe'});
+          const npm = (root) => execSync('npm install --ignore-scripts --no-audit --no-fund', {cwd: root, stdio: 'pipe'});
+
+          const rootPackage = {name: 'root', version: '1.0.0', private: true, type: 'module', dependencies: {chalk: '4.1.2', 'log-symbols': '7.0.1'}};
+          const workspace = {
+            'index.js': own,
+            'packages/a/package.json': {name: 'a', version: '1.0.0', type: 'module', dependencies: {'log-symbols': '4.1.0'}},
+            'packages/a/index.js': own,
+            'packages/b/index.js': own
+          };
+          const cases = {
+            'npm, one package': {
+              install: npm,
+              files: {'package.json': {...rootPackage, dependencies: {chalk: '4.1.2', 'log-symbols': '4.1.0'}}, 'index.js': own},
+              mine: ['index.js'], oldTouchesInstalled: false
+            },
+            'npm workspaces, two versions of a dependency': {
+              install: npm,
+              files: {'package.json': {...rootPackage, workspaces: ['packages/*']}, ...workspace,
+                'packages/b/package.json': {name: 'b', version: '1.0.0', type: 'module', dependencies: {a: '1.0.0'}}},
+              mine: ['index.js', 'packages/a/index.js', 'packages/b/index.js'], oldTouchesInstalled: true
+            },
+            'npm workspaces, one version of each dependency': {
+              install: npm,
+              files: {'package.json': {...rootPackage, workspaces: ['packages/*'], dependencies: {chalk: '4.1.2', 'log-symbols': '4.1.0'}}, ...workspace,
+                'packages/b/package.json': {name: 'b', version: '1.0.0', type: 'module', dependencies: {a: '1.0.0'}}},
+              mine: ['index.js', 'packages/a/index.js', 'packages/b/index.js'], oldTouchesInstalled: false
+            },
+            'npm workspaces, an installed package with a color the codemod does not know': {
+              install: npm,
+              files: {'package.json': {...rootPackage, workspaces: ['packages/*'], dependencies: {chalk: '4.1.2', boxen: '8.0.1'}}, ...workspace,
+                'packages/a/package.json': {name: 'a', version: '1.0.0', type: 'module', dependencies: {boxen: '5.1.2'}},
+                'packages/b/package.json': {name: 'b', version: '1.0.0', type: 'module', dependencies: {a: '1.0.0'}}},
+              mine: ['index.js', 'packages/a/index.js', 'packages/b/index.js'], oldTouchesInstalled: null, oldFails: true
+            },
+            'pnpm workspace': {
+              install: pnpm,
+              files: {'package.json': rootPackage, 'pnpm-workspace.yaml': "packages:\n  - 'packages/*'\n", ...workspace,
+                'packages/b/package.json': {name: 'b', version: '1.0.0', type: 'module', dependencies: {a: 'workspace:*'}}},
+              mine: ['index.js', 'packages/a/index.js', 'packages/b/index.js'], oldTouchesInstalled: null
+            },
+            'separate installs in subfolders': {
+              install: (root) => { npm(root); npm(path.join(root, 'packages/a')); },
+              files: {'package.json': rootPackage, ...workspace, 'packages/b/package.json': {name: 'b', version: '1.0.0'}},
+              mine: ['index.js', 'packages/a/index.js', 'packages/b/index.js'], oldTouchesInstalled: true
+            },
+            'a project that lies below node_modules': {
+              below: 'node_modules/@scope/project',
+              install: npm,
+              files: {'package.json': {...rootPackage, dependencies: {chalk: '4.1.2'}}, 'index.js': own, 'src/deep/file.js': own},
+              mine: ['index.js', 'src/deep/file.js'], oldTouchesInstalled: false
+            },
+            '--include with the sibling folder': {
+              from: 'packages/b', include: '../a/**/*.js',
+              install: (root) => { npm(root); npm(path.join(root, 'packages/a')); },
+              files: {'package.json': rootPackage, ...workspace, 'packages/b/package.json': {name: 'b', version: '1.0.0', dependencies: {chalk: '4.1.2'}}},
+              mine: ['packages/a/index.js'], oldTouchesInstalled: null, newMayTouch: true
+            },
+            '--include with an installed package on purpose': {
+              include: 'packages/a/node_modules/log-symbols/*.js',
+              install: (root) => { npm(root); npm(path.join(root, 'packages/a')); },
+              files: {'package.json': rootPackage, ...workspace, 'packages/b/package.json': {name: 'b', version: '1.0.0'}},
+              mine: [], oldTouchesInstalled: true
+            }
+          };
+
+          let bad = 0;
+          const check = (right, what) => { if (!right) { bad++; console.log('  BAD', what); } };
+          let number = 0;
+          for (const [name, test] of Object.entries(cases)) {
+            console.log(`== ${name}`);
+            for (const code of ['old', 'new']) {
+              const root = path.join(base, `${number}-${code}`, test.below ?? 'project');
+              fs.mkdirSync(root, {recursive: true});
+              write(root, test.files);
+              test.install(root);
+              const before = hashes(root);
+              const nested = [...before.keys()].filter((file) => /[^/].*\/node_modules\//.test(file) && !file.startsWith('node_modules/') && /\.(js|ts)$/.test(file)).length;
+              const args = [path.join(repo, `lib-${code}`, 'cli.js'), 'migrate', 'chalk'];
+              if (test.include) args.push('--include', test.include);
+              const run = spawnSync(process.execPath, args, {cwd: path.join(root, test.from ?? '.'), encoding: 'utf8'});
+              const after = hashes(root);
+              const changed = [...after].filter(([file, hash]) => before.get(file) !== hash).map(([file]) => file);
+              const installed = changed.filter((file) => /(^|\/)node_modules\//.test(file));
+              const mine = changed.filter((file) => !installed.includes(file));
+              const summary = (run.stdout + run.stderr).split(/\r?\n/).filter((line) => /files migrated|No files found|Error|Could not/.test(line)).map((line) => line.replace(/^\W+/, '')).join(' | ');
+              console.log(`  ${code}: exit ${run.status}; "${summary}"; nested installed .js/.ts files ${nested}; own files changed: ${mine.join(', ') || 'none'}; installed files changed: ${installed.length} ${installed.slice(0, 5).join(', ')}`);
+              if (name.includes('two versions') || name === 'pnpm workspace') {
+                const load = spawnSync(process.execPath, ['--input-type=commonjs', '-e', "console.log(typeof require('log-symbols').success)"], {cwd: path.join(root, 'packages/a'), encoding: 'utf8'});
+                console.log(`  ${code}: load log-symbols from packages/a: ${load.status === 0 ? load.stdout.trim() : load.stderr.split(/\r?\n/).find((line) => /Error/.test(line))}`);
+              }
+              if (name === 'pnpm workspace') {
+                const store = spawnSync(`npx --yes pnpm@10 store status --store-dir "${path.join(root, '..', 'store')}"`, {cwd: root, encoding: 'utf8', shell: true});
+                console.log(`  ${code}: pnpm store status: exit ${store.status} ${(store.stdout + store.stderr).trim().split(/\r?\n/).slice(0, 3).join(' | ')}`);
+              }
+              const fails = code === 'old' && test.oldFails === true;
+              check((run.status !== 0) === fails, `exit code, expected ${fails ? 'an error' : 0}`);
+              if (!fails) check(JSON.stringify([...mine].sort()) === JSON.stringify([...test.mine].sort()), `own files, expected ${test.mine.join(', ') || 'none'}`);
+              if (code === 'new' && !test.newMayTouch) check(installed.length === 0, 'installed files changed with the new code');
+              if (code === 'old' && test.oldTouchesInstalled !== null) check((installed.length > 0) === test.oldTouchesInstalled, `old code, expected installed files changed: ${test.oldTouchesInstalled}`);
+            }
+            number++;
+          }
+          console.log('not as expected:', bad);
+          process.exit(bad ? 1 : 0);
+          EOF
+          node measure.mjs
