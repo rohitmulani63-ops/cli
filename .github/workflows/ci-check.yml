@@ -1,0 +1,153 @@
+name: ci-check
+
+on:
+  push:
+    branches: ['ci-check/migrate-unchanged-1']
+
+permissions:
+  contents: read
+
+env:
+  # main, the code from before the change
+  OLD_SHA: 0eeb87bbd279212f57e36f7a89c23056096be499
+
+jobs:
+  with-change:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [22.x, 24.x, 26.x]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node-version }}
+      - run: npm ci --ignore-scripts
+      - run: npm run format:check
+      - run: npm run build
+      - run: npm run test
+
+  # the new tests against the old code, three times
+  must-fail:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.x
+      - run: npm ci --ignore-scripts
+      - name: old code, new tests
+        run: |
+          git show "$OLD_SHA:src/commands/migrate.ts" > src/commands/migrate.ts
+          git diff --stat
+          npm run build:js
+          for i in 1 2 3; do
+            npx vitest run src/test/cli.test.ts --reporter=json --outputFile="$RUNNER_TEMP/r$i.json" || true
+          done
+          node -e '
+            const fs = require("fs");
+            const suite = "migrate with files that need no change";
+            let seen = 0;
+            let other = 0;
+            for (let i = 1; i <= 3; i++) {
+              const report = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/r" + i + ".json", "utf8"));
+              const tests = report.testResults.flatMap((r) => r.assertionResults);
+              const failed = tests.filter((t) => t.status === "failed");
+              console.log("run", i, "tests", tests.length, "failed", failed.map((t) => t.title + ": " + t.failureMessages[0].split("\n")[0]));
+              for (const t of failed) t.ancestorTitles.includes(suite) ? seen++ : other++;
+            }
+            console.log("new tests failed:", seen, "other failures:", other);
+            process.exit(seen === 9 && other === 0 ? 0 : 1);
+          '
+
+  # every codemod on files that use none of the packages, old and new code
+  measure:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.x
+      - run: npm ci --ignore-scripts
+      - name: build new and old
+        run: |
+          npm run build:js
+          cp -r lib lib-new
+          git show "$OLD_SHA:src/commands/migrate.ts" > src/commands/migrate.ts
+          npm run build:js
+          cp -r lib lib-old
+      - name: compare
+        run: |
+          cat > measure.mjs <<'EOF'
+          import {spawnSync} from 'node:child_process';
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import {fixableReplacements} from './lib-new/commands/fixable-replacements.js';
+
+          const repo = process.cwd();
+          const base = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'measure-'));
+          const plain = 'const list = [1, 2, 3];\n\nexport function sum() {\n  return list.reduce((a, b) => a + b, 0);\n}\n';
+          const chalk = "import chalk from 'chalk';\n\nconsole.log(chalk.red('hi'));\n";
+          const idle = {
+            'plain.js': plain,
+            'plain.ts': plain.replace('sum()', 'sum(): number'),
+            'crlf.js': plain.replaceAll('\n', '\r\n'),
+            'bom.js': '\uFEFF' + plain,
+            'blank-first.js': '\n\n' + plain,
+            'comment-first.js': '#!/usr/bin/env node\n// hello\n' + plain,
+            'no-end-newline.js': plain.trimEnd(),
+            'empty.js': '',
+            'latin1.js': Buffer.from('// caf\u00e9\n' + plain, 'latin1')
+          };
+          const sets = {
+            chalk: {names: ['chalk'], files: {...idle, 'uses-chalk.js': chalk, 'uses-chalk-crlf.js': chalk.replaceAll('\n', '\r\n')}},
+            all: {names: fixableReplacements.map((r) => r.from), files: {...idle}}
+          };
+          let bad = 0;
+          for (const [name, set] of Object.entries(sets)) {
+            const result = {};
+            for (const code of ['old', 'new']) {
+              const root = path.join(base, `${name}-${code}`);
+              fs.mkdirSync(root);
+              fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({
+                name: 'measure', version: '1.0.0', type: 'module',
+                dependencies: Object.fromEntries(set.names.map((n) => [n, '1.0.0']))
+              }));
+              for (const [file, content] of Object.entries(set.files)) fs.writeFileSync(path.join(root, file), content);
+              const run = spawnSync(process.execPath, [path.join(repo, `lib-${code}`, 'cli.js'), 'migrate', '--all'], {cwd: root, encoding: 'utf8', maxBuffer: 1e9});
+              const out = run.stdout + run.stderr;
+              const changed = Object.keys(set.files).filter((f) => !fs.readFileSync(path.join(root, f)).equals(Buffer.from(set.files[f])));
+              const total = /(\d+) files migrated/.exec(out)?.[1];
+              console.log(`== ${name}, ${set.names.length} packages, ${code}: exit ${run.status}, says ${total} of ${Object.keys(set.files).length} files, really changed: ${changed.join(', ') || 'none'}`);
+              if (run.status !== 0) console.log(out.slice(-1500));
+              result[code] = {status: run.status, changed, total, content: Object.fromEntries(changed.map((f) => [f, fs.readFileSync(path.join(root, f), 'utf8')]))};
+            }
+            for (const f of result.new.changed) {
+              if (result.new.content[f] !== result.old.content[f]) { bad++; console.log('BAD: result differs between old and new', f); }
+            }
+            if (result.new.status !== 0) { bad++; console.log('BAD: exit code'); }
+            if (Number(result.new.total) !== result.new.changed.length) { bad++; console.log('BAD: new count is not the number of changed files'); }
+          }
+          console.log('not as expected:', bad);
+          process.exit(bad ? 1 : 0);
+          EOF
+          node measure.mjs
